@@ -1,0 +1,53 @@
+﻿name: Public upstream Kodi build pilot
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Build and test public upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Disk {
+            $free = (Get-PSDrive D).Free
+            Write-Host "D free bytes: $free"
+            if ($free -lt 2GB) { throw 'Disk reserve' }
+          }
+          Disk
+          git clone --no-checkout https://github.com/xbmc/xbmc.git D:/kodi-pilot
+          Set-Location D:/kodi-pilot
+          git checkout --detach d686683a55d50e576dd282f53fb2bf9914931b38
+          if ((git rev-parse HEAD) -ne 'd686683a55d50e576dd282f53fb2bf9914931b38') { throw 'Source pin' }
+          cmake --version
+          java -version
+          $env:BUILD_CACHE_ENTRIES = '0'
+          Push-Location tools/buildsteps/windows
+          cmd /c download-dependencies.bat x64
+          cmd /c download-msys2.bat sh
+          Pop-Location
+          $msys = 'project/BuildDependencies/msys64/usr/bin'
+          foreach ($f in @('sh.exe','gcc.exe','gas-preprocessor.pl')) {
+            if (!(Test-Path "$msys/$f")) { throw "Missing $f" }
+            Get-FileHash "$msys/$f"
+          }
+          Get-FileHash project/BuildDependencies/downloads2/gas-preprocessor.tar.gz
+          Disk
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DENABLE_CCACHE=OFF
+          cmake --build build --config Release
+          Disk
+          cmake --build build --config Release --target kodi-test
+          Push-Location build
+          if (Test-Path gtest-fresh.xml) { throw 'Stale XML' }
+          Get-FileHash Release/kodi-test.exe
+          ./Release/kodi-test.exe --gtest_output=xml:gtest-fresh.xml
+          [xml]$result = Get-Content gtest-fresh.xml -Raw
+          $cases = @($result.SelectNodes('//testcase'))
+          $passed = @($cases | Where-Object { $_.status -eq 'run' -and !$_.failure -and !$_.error -and !$_.skipped }).Count
+          Write-Host "Total=$($cases.Count) Passed=$passed Failures=$($result.testsuites.failures) Disabled=$($result.testsuites.disabled)"
+          Get-FileHash gtest-fresh.xml
+          if ($passed -ne 2428 -or [int]$result.testsuites.failures -ne 0) { throw 'Test population or outcome differs; review required' }
+          Pop-Location

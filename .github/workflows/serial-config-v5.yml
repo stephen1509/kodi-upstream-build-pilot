@@ -1,0 +1,64 @@
+name: Secure Boot serial configuration probe
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: serial-config-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Verify configuration without boot
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $name="public-serial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root=Join-Path $env:RUNNER_TEMP $name
+          $pipe="\\.\pipe\$name"
+          function Assert($ok,$msg) { if (-not $ok) { throw $msg } }
+          Assert ($name -match '^public-serial-[0-9]+-[0-9]+$') 'Identity'
+          Assert (-not (Get-VM -Name $name -ErrorAction SilentlyContinue)) 'Existing VM'
+          Assert (-not (Test-Path $root)) 'Existing directory'
+          $os=Get-CimInstance Win32_OperatingSystem
+          Assert (($os.FreePhysicalMemory-0.3*$os.TotalVisibleMemorySize) -ge 1048576) 'RAM reserve'
+          New-Item -ItemType Directory $root | Out-Null
+          try {
+            $vm=New-VM -Name $name -Generation 2 -MemoryStartupBytes 1GB -NoVHD -Path $root
+            Assert ((Get-VMFirmware -VM $vm).SecureBoot -eq 'On') 'Initial Secure Boot'
+            Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority
+            Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -AutomaticStartAction Nothing -AutomaticStopAction TurnOff
+            Set-VMProcessor -VM $vm -Count 1
+            Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
+            Get-VMIntegrationService -VM $vm | Where-Object Name -ne Heartbeat | Disable-VMIntegrationService
+            Set-VMComPort -VMName $name -Number 1 -Path $pipe -DebuggerMode Off
+            $ports=@(Get-VMComPort -VMName $name)
+            $port=@($ports | Where-Object Number -eq 1)
+            Assert ($port.Count -eq 1 -and $port[0].Path -eq $pipe -and "$($port[0].DebuggerMode)" -eq 'Off') 'Serial readback'
+            Assert (@($ports | Where-Object {$_.Number -ne 1 -and $_.Path}).Count -eq 0) 'Other ports'
+            Assert ((Get-VMFirmware -VM $vm).SecureBoot -eq 'On') 'Final Secure Boot'
+            Assert ((Get-VM -Id $vm.Id).State -eq 'Off') 'VM must remain off'
+            Assert (@(Get-VMNetworkAdapter -VM $vm).Count -eq 0) 'NIC'
+            Assert (@(Get-VMHardDiskDrive -VM $vm).Count -eq 0) 'Disk'
+            Assert (@(Get-VMIntegrationService -VM $vm | Where-Object {$_.Enabled -and $_.Name -ne 'Heartbeat'}).Count -eq 0) 'Integration'
+            Assert (@(Get-VMSnapshot -VM $vm).Count -eq 0) 'Snapshots'
+            Write-Output 'SERIAL_CONFIGURATION_PASS SECURE_BOOT_ON DEBUGGER_OFF NO_BOOT'
+          } finally {
+            $owned=Get-VM -Name $name -ErrorAction SilentlyContinue
+            if ($owned) { Remove-VM -VM $owned -Force }
+            if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+          }
+      - name: Verify cleanup
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $name="public-serial-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if ($name -notmatch '^public-serial-[0-9]+-[0-9]+$') { throw 'Identity' }
+          $root=Join-Path $env:RUNNER_TEMP $name
+          $vm=Get-VM -Name $name -ErrorAction SilentlyContinue
+          if ($vm) { Remove-VM -VM $vm -Force }
+          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+          if ((Get-VM -Name $name -ErrorAction SilentlyContinue) -or (Test-Path $root)) { throw 'Cleanup failed' }
+          Write-Output 'CLEANUP_VERIFIED'

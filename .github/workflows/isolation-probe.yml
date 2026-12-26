@@ -1,0 +1,26 @@
+﻿name: Read-only isolation capability probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Read-only capability inventory
+        shell: pwsh
+        run: |
+          Write-Host "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,TotalVisibleMemorySize,FreePhysicalMemory | Format-List
+          Get-CimInstance Win32_ComputerSystem | Select-Object HypervisorPresent | Format-List
+          Get-CimInstance Win32_Processor | Select-Object NumberOfCores,NumberOfLogicalProcessors,VirtualizationFirmwareEnabled,SecondLevelAddressTranslationExtensions,VMMonitorModeExtensions | Format-List
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free | Format-Table
+          try { Get-WindowsFeature Hyper-V | Select-Object Name,InstallState | Format-List } catch { Write-Host "Hyper-V role query unavailable" }
+          foreach ($name in @('Get-VM','Get-VMHost','qemu-system-x86_64.exe')) {
+            $cmd=Get-Command $name -ErrorAction SilentlyContinue
+            Write-Host "$name available=$([bool]$cmd)"
+          }
+          foreach ($name in @('vmms','vmcompute')) {
+            $svc=Get-Service $name -ErrorAction SilentlyContinue
+            if ($svc) { $svc | Select-Object Name,Status | Format-List } else { Write-Host "$name unavailable" }
+          }

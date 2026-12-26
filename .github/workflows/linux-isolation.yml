@@ -1,0 +1,182 @@
+name: Diskless authenticated Linux isolation feasibility
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: linux-isolation-one-at-a-time
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Authenticate, boot, observe and clean up one disposable VM
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $deadline = [Diagnostics.Stopwatch]::StartNew()
+          $name = 'public-linux-probe-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT
+          if ($name -notmatch '^public-linux-probe-[0-9]+-[0-9]+$') { throw 'Invalid job identity' }
+          $root = Join-Path $env:RUNNER_TEMP $name
+          if ((Test-Path -LiteralPath $root) -or (Get-VM -Name $name -ErrorAction SilentlyContinue)) { throw 'Existing job-owned identity' }
+          $vm = $null; $created = $false; $clean = $false; $stage = 'PREFLIGHT'; $verified = $false; $heartbeat = $false; $receipt = $null
+          function Assert-True($condition, [string]$message) { if (-not $condition) { throw $message } }
+          function Budget([int]$seconds) { Assert-True ($deadline.Elapsed.TotalSeconds + $seconds -lt 800) 'Inner deadline would be exceeded' }
+          function Native-Checked([string]$exe,[string[]]$argsList,[string]$log) {
+            $old=$ErrorActionPreference; $ErrorActionPreference='Continue'
+            try { & $exe @argsList 1> $log 2> ($log+'.err'); $code=$LASTEXITCODE } finally { $ErrorActionPreference=$old }
+            Assert-True ($code -eq 0) 'Native command failed'
+          }
+          function Download([string]$url,[string]$out,[int]$seconds,[int64]$size) {
+            Budget ($seconds+5)
+            Native-Checked 'curl.exe' @('--proto','=https','--proto-redir','=https','--fail','--location','--silent','--show-error','--connect-timeout','15','--max-time',"$seconds",'--max-filesize',"$size",'--output',$out,$url) (Join-Path $root 'download.log')
+            Assert-True ((Get-Item -LiteralPath $out).Length -gt 0 -and (Get-Item -LiteralPath $out).Length -le $size) 'Invalid download size'
+          }
+          function Guard-VM {
+            $v=Get-VM -Id $vm.Id
+            Assert-True ($v.Generation -eq 2 -and $v.ProcessorCount -eq 1 -and -not $v.DynamicMemoryEnabled -and $v.MemoryStartup -eq 1GB) 'VM resource settings changed'
+            $fw=Get-VMFirmware -VM $v
+            Assert-True ("$($fw.SecureBoot)" -eq 'On' -and "$($fw.SecureBootTemplate)" -eq 'MicrosoftUEFICertificateAuthority') 'Secure Boot template/state failed'
+            Assert-True (@(Get-VMNetworkAdapter -VM $v).Count -eq 0) 'Unexpected VM NIC'
+            Assert-True (@(Get-VMHardDiskDrive -VM $v).Count -eq 0) 'Unexpected VM disk'
+            Assert-True (@(Get-VMDvdDrive -VM $v).Count -eq 2) 'Unexpected optical devices'
+            $enabled=@(Get-VMIntegrationService -VM $v | Where-Object Enabled)
+            Assert-True ($enabled.Count -eq 1 -and $enabled[0].Name -eq 'Heartbeat') 'Unexpected integration interface'
+            Assert-True (@(Get-VMComPort -VM $v | Where-Object Path).Count -eq 0) 'Unexpected serial port'
+            Assert-True (@(Get-VMSnapshot -VM $v).Count -eq 0) 'Unexpected snapshot'
+          }
+          function Keyboard-Key([uint32]$key) {
+            $r=Invoke-CimMethod -InputObject $keyboard -MethodName TypeKey -Arguments @{keyCode=$key} -OperationTimeoutSec 8
+            Assert-True ($r.ReturnValue -eq 0) 'Keyboard key failed'
+          }
+          try {
+            New-Item -ItemType Directory -Path $root | Out-Null
+            [IO.File]::WriteAllText((Join-Path $root 'host-sentinel.txt'),'host-only-public-fixture')
+            $os=Get-CimInstance Win32_OperatingSystem
+            Assert-True (($os.FreePhysicalMemory*1KB - ($os.TotalVisibleMemorySize*1KB*.30)) -ge 1GB) 'Runner RAM reserve failed'
+            $drive=(Get-Item -LiteralPath $root).PSDrive
+            Assert-True ($drive.Free -ge 6GB) 'Runner disk reserve failed'
+            Assert-True ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REPOSITORY -eq 'stephen1509/kodi-upstream-build-pilot') 'Unexpected workflow identity'
+            $stage='FIXTURE'; $fixture=Join-Path $root 'fixture.py'; $proof=Join-Path $root 'proof.sh'; $isoFixture=Join-Path $root 'fixture.iso'; $nonce=Join-Path $root 'nonce.txt'
+            [IO.File]::WriteAllBytes($fixture,[Convert]::FromBase64String('IiIiVHJ1c3RlZCBnZW5lcmljIHByb2JlIHN1cHBvcnQ6IHRpbnkgSVNPOTY2MCBmaXh0dXJlIGFuZCBib3VuZGVkIFJHQjU2NSBkZWNvZGluZy4iIiIKaW1wb3J0IGhhc2hsaWIsIHBhdGhsaWIsIHNlY3JldHMsIHN0cnVjdCwgc3lzLCB1bml0dGVzdApTPTIwNDg7IFc9NjQwOyBIPTQ4MDsgTUFHSUM9JzExMDEwMDExMTAxMDAxMDEnOyBFTkQ9JzEwMTEwMTAwMTExMDAwMDEwMTEwMTAwMTEwMDAxMTAxJwoKZGVmIGIxNihuKTogcmV0dXJuIHN0cnVjdC5wYWNrKCc8SCcsbikrc3RydWN0LnBhY2soJz5IJyxuKQpkZWYgYjMyKG4pOiByZXR1cm4gc3RydWN0LnBhY2soJzxJJyxuKStzdHJ1Y3QucGFjaygnPkknLG4pCmRlZiByZWMoZXh0ZW50LHNpemUsbmFtZSxkaXJmbGFnPTApOgogICAgbj0zMytsZW4obmFtZSkrKGxlbihuYW1lKSUyPT0wKQogICAgcmV0dXJuIGJ5dGVzKFtuLDBdKStiMzIoZXh0ZW50KStiMzIoc2l6ZSkrYnl0ZXMoWzEyNiwxLDEsMCwwLDAsMCxkaXJmbGFnLDAsMF0pK2IxNigxKStieXRlcyhbbGVuKG5hbWUpXSkrbmFtZStieXRlcyhsZW4obmFtZSklMj09MCkKZGVmIGZpeHR1cmVfaXNvKHBhdGgsbm9uY2UpOgogICAgYXNzZXJ0IGxlbihub25jZSk9PTY0IGFuZCBzZXQobm9uY2UpPD1zZXQoJzAxJykKICAgIHNjcmlwdD1wYXRobGliLlBhdGgoX19maWxlX18pLndpdGhfbmFtZSgncHJvb2Yuc2gnKS5yZWFkX2J5dGVzKCkKICAgIGZpbGVzPVsoYidOT05DRS5UWFQ7MScsbm9uY2UuZW5jb2RlKCkrYidcbicpLChiJ1BST09GLlNIOzEnLHNjcmlwdCldCiAgICBhc3NlcnQgYWxsKGxlbihkYXRhKTw9UyBmb3IgXyxkYXRhIGluIGZpbGVzKQogICAgc2VjdG9ycz0yNDsgaW1hZ2U9Ynl0ZWFycmF5KFMqc2VjdG9ycyk7IHA9bWVtb3J5dmlldyhpbWFnZSlbMTYqUzoxNypTXQogICAgcFs6N109YidceDAxQ0QwMDFceDAxJzsgcFs4OjQwXT1iJyAnKjMyOyBwWzQwOjcyXT1iJ0lTT0xBVElPTiAgICAgICAnLmxqdXN0KDMyLGInICcpCiAgICBwWzgwOjg4XT1iMzIoc2VjdG9ycyk7IHBbMTIwOjEyNF09YjE2KDEpOyBwWzEyNDoxMjhdPWIxNigxKTsgcFsxMjg6MTMyXT1iMTYoUyk7IHBbMTMyOjE0MF09YjMyKDEwKQogICAgcFsxNDA6MTQ0XT1zdHJ1Y3QucGFjaygnPEknLDE4KTsgcFsxNDg6MTUyXT1zdHJ1Y3QucGFjaygnPkknLDE5KTsgcFsxNTY6MTkwXT1yZWMoMjAsUyxiJ1wwJywyKQogICAgcFsxOTA6ODEzXT1iJyAnKjYyMwogICAgZm9yIHN0YXJ0IGluIFs4MTMsODMwLDg0Nyw4NjRdOiBwW3N0YXJ0OnN0YXJ0KzE3XT1iJzIwMjYwMTAxMDAwMDAwMDBcMCcKICAgIHBbODgxXT0xCiAgICBpbWFnZVsxNypTOjE3KlMrN109YidceGZmQ0QwMDFceDAxJwogICAgaW1hZ2VbMTgqUzoxOCpTKzEwXT1iJ1x4MDFcMCcrc3RydWN0LnBhY2soJzxJJywyMCkrc3RydWN0LnBhY2soJzxIJywxKStiJ1wwXDAnCiAgICBpbWFnZVsxOSpTOjE5KlMrMTBdPWInXHgwMVwwJytzdHJ1Y3QucGFjaygnPkknLDIwKStzdHJ1Y3QucGFjaygnPkgnLDEpK2InXDBcMCcKICAgIHJvb3Q9cmVjKDIwLFMsYidcMCcsMikrcmVjKDIwLFMsYidcMScsMikKICAgIGZvciBpLChuYW1lLGRhdGEpIGluIGVudW1lcmF0ZShmaWxlcywyMSk6CiAgICAgICAgcm9vdCs9cmVjKGksbGVuKGRhdGEpLG5hbWUpOyBpbWFnZVtpKlM6aSpTK2xlbihkYXRhKV09ZGF0YQogICAgaW1hZ2VbMjAqUzoyMCpTK2xlbihyb290KV09cm9vdAogICAgcGF0aGxpYi5QYXRoKHBhdGgpLndyaXRlX2J5dGVzKGltYWdlKQogICAgcmV0dXJuIGhhc2hsaWIuc2hhMjU2KGltYWdlKS5oZXhkaWdlc3QoKQoKZGVmIHNpZ25hbF9waXhlbHMocmF3KToKICAgIGlmIGxlbihyYXcpIT1XKkgqMjogcmFpc2UgVmFsdWVFcnJvcignc2l6ZScpCiAgICBwb2ludHM9W107IHBpeGVscz1ieXRlYXJyYXkoVypIKQogICAgZm9yIGksKHYsKSBpbiBlbnVtZXJhdGUoc3RydWN0Lml0ZXJfdW5wYWNrKCc8SCcscmF3KSk6CiAgICAgICAgcixnLGI9KHY+PjExKSYzMSwodj4+NSkmNjMsdiYzMQogICAgICAgIGlmIHI+PTEyIGFuZCBnPDEyIGFuZCBiPDg6IGNvbG9yPTEKICAgICAgICBlbGlmIGc+PTIyIGFuZCByPDggYW5kIGI8ODogY29sb3I9MgogICAgICAgIGVsc2U6IGNvbnRpbnVlCiAgICAgICAgcGl4ZWxzW2ldPWNvbG9yOyBwb2ludHMuYXBwZW5kKChpJVcsaS8vVykpCiAgICBpZiBub3QgcG9pbnRzOiByYWlzZSBWYWx1ZUVycm9yKCdubyBzaWduYWwnKQogICAgeHMseXM9emlwKCpwb2ludHMpOyBsZWZ0LHJpZ2h0LHRvcCxib3R0b209bWluKHhzKSxtYXgoeHMpLG1pbih5cyksbWF4KHlzKQogICAgd3csaGg9cmlnaHQtbGVmdCsxLGJvdHRvbS10b3ArMQogICAgaWYgd3c8MTYwIG9yIGhoPDgwIG9yIHd3Plcgb3IgaGg+SDogcmFpc2UgVmFsdWVFcnJvcignZXh0ZW50JykKICAgIG91dD1bXQogICAgZm9yIHJvdyBpbiByYW5nZSg4KToKICAgICAgICBmb3IgY29sIGluIHJhbmdlKDE2KToKICAgICAgICAgICAgIyBpbnNwZWN0IGNlbnRyYWwgaGFsZi1jZWxsOyByZWplY3QgbWl4ZWQvYmxhbmsgcGl4ZWxzIHJhdGhlciB0aGFuIGd1ZXNzCiAgICAgICAgICAgIHgwPWxlZnQraW50KChjb2wrLjI1KSp3dy8xNik7IHgxPWxlZnQraW50KChjb2wrLjc1KSp3dy8xNikKICAgICAgICAgICAgeTA9dG9wK2ludCgocm93Ky4yNSkqaGgvOCk7IHkxPXRvcCtpbnQoKHJvdysuNzUpKmhoLzgpCiAgICAgICAgICAgIHNhbXBsZT1bcGl4ZWxzW3kqVyt4XSBmb3IgeSBpbiByYW5nZSh5MCx5MSkgZm9yIHggaW4gcmFuZ2UoeDAseDEpXQogICAgICAgICAgICBjb3VudD1bc2FtcGxlLmNvdW50KDEpLHNhbXBsZS5jb3VudCgyKV0KICAgICAgICAgICAgaWYgbWF4KGNvdW50KTxsZW4oc2FtcGxlKSouOTg6IHJhaXNlIFZhbHVlRXJyb3IoJ2FtYmlndW91cyBwaXhlbCcpCiAgICAgICAgICAgIG91dC5hcHBlbmQoJzEnIGlmIGNvdW50WzFdPmNvdW50WzBdIGVsc2UgJzAnKQogICAgcmV0dXJuICcnLmpvaW4ob3V0KQoKZGVmIHZhbGlkYXRlKHJhdyxub25jZSk6CiAgICBiaXRzPXNpZ25hbF9waXhlbHMocmF3KQogICAgaWYgYml0c1s6MTZdIT1NQUdJQyBvciBiaXRzWzE2OjgwXSE9bm9uY2Ugb3IgYml0c1s5NjpdIT1FTkQ6IHJhaXNlIFZhbHVlRXJyb3IoJ2hlYWRlciBub25jZSB0cmFpbGVyJykKICAgIGZsYWdzPWJpdHNbODA6ODhdOyBpbnY9Yml0c1s4ODo5Nl0KICAgIGlmIGludiE9Jycuam9pbignMScgaWYgeD09JzAnIGVsc2UgJzAnIGZvciB4IGluIGZsYWdzKTogcmFpc2UgVmFsdWVFcnJvcignaW50ZWdyaXR5JykKICAgIHJldHVybiBmbGFncwoKZGVmIHN5bnRoZXRpYyhiaXRzKToKICAgIHJhdz1ieXRlYXJyYXkoVypIKjIpCiAgICBmb3Igcm93IGluIHJhbmdlKDgpOgogICAgICAgIGZvciBjb2wgaW4gcmFuZ2UoMTYpOgogICAgICAgICAgICBwaXhlbD1zdHJ1Y3QucGFjaygnPEgnLDB4MDU0MCBpZiBiaXRzW3JvdyoxNitjb2xdPT0nMScgZWxzZSAweGE4MDApCiAgICAgICAgICAgIGZvciB5IGluIHJhbmdlKDI0K3JvdyoyNCwyNCsocm93KzEpKjI0KToKICAgICAgICAgICAgICAgIHg9MTgrY29sKjI0OyByYXdbMiooeSpXK3gpOjIqKHkqVyt4KzI0KV09cGl4ZWwqMjQKICAgIHJldHVybiBieXRlcyhyYXcpCgpjbGFzcyBUZXN0cyh1bml0dGVzdC5UZXN0Q2FzZSk6CiAgICBkZWYgc2V0VXAoc2VsZik6IHNlbGYubj0nMDEnKjMyOyBzZWxmLmJpdHM9TUFHSUMrc2VsZi5uKycxMTExMTExMScrJzAwMDAwMDAwJytFTkQKICAgIGRlZiB0ZXN0X3ZhbGlkKHNlbGYpOiBzZWxmLmFzc2VydEVxdWFsKHZhbGlkYXRlKHN5bnRoZXRpYyhzZWxmLmJpdHMpLHNlbGYubiksJzExMTExMTExJykKICAgIGRlZiB0ZXN0X3BhcnRpYWwoc2VsZik6IHNlbGYuYXNzZXJ0RXF1YWwodmFsaWRhdGUoc3ludGhldGljKE1BR0lDK3NlbGYubisnMTAxMDEwMTAnKycwMTAxMDEwMScrRU5EKSxzZWxmLm4pLCcxMDEwMTAxMCcpCiAgICBkZWYgdGVzdF9ub25jZShzZWxmKTogc2VsZi5hc3NlcnRSYWlzZXMoVmFsdWVFcnJvcix2YWxpZGF0ZSxzeW50aGV0aWMoc2VsZi5iaXRzKSwnMTAnKjMyKQogICAgZGVmIHRlc3RfaW52ZXJzaW9uKHNlbGYpOiBzZWxmLmFzc2VydFJhaXNlcyhWYWx1ZUVycm9yLHZhbGlkYXRlLHN5bnRoZXRpYyhzZWxmLmJpdHNbOjg4XSsnMTExMTExMTEnK0VORCksc2VsZi5uKQogICAgZGVmIHRlc3Rfc2l6ZShzZWxmKTogc2VsZi5hc3NlcnRSYWlzZXMoVmFsdWVFcnJvcix2YWxpZGF0ZSxiJzAnKjI1NyxzZWxmLm4pCiAgICBkZWYgdGVzdF9ibGFuayhzZWxmKTogc2VsZi5hc3NlcnRSYWlzZXMoVmFsdWVFcnJvcix2YWxpZGF0ZSxieXRlcyhXKkgqMiksc2VsZi5uKQogICAgZGVmIHRlc3RfdHJhaWxlcihzZWxmKTogc2VsZi5hc3NlcnRSYWlzZXMoVmFsdWVFcnJvcix2YWxpZGF0ZSxzeW50aGV0aWMoc2VsZi5iaXRzWzotMV0rJzAnIGlmIHNlbGYuYml0c1stMV09PScxJyBlbHNlIHNlbGYuYml0c1s6LTFdKycxJyksc2VsZi5uKQogICAgZGVmIHRlc3RfbWl4ZWQoc2VsZik6CiAgICAgICAgcmF3PWJ5dGVhcnJheShzeW50aGV0aWMoc2VsZi5iaXRzKSk7IHA9MiooMzIqVysyNik7IHJhd1twOnArMjRdPWInXDAnKjI0CiAgICAgICAgc2VsZi5hc3NlcnRSYWlzZXMoVmFsdWVFcnJvcix2YWxpZGF0ZSxyYXcsc2VsZi5uKQoKaWYgX19uYW1lX189PSdfX21haW5fXyc6CiAgICBpZiBzeXMuYXJndlsxXT09J3Rlc3QnOiB1bml0dGVzdC5tYWluKGFyZ3Y9W3N5cy5hcmd2WzBdXSkKICAgIGVsaWYgc3lzLmFyZ3ZbMV09PSdtYWtlJzoKICAgICAgICBub25jZT0nJy5qb2luKGYne2I6MDhifScgZm9yIGIgaW4gc2VjcmV0cy50b2tlbl9ieXRlcyg4KSk7IHBhdGhsaWIuUGF0aChzeXMuYXJndlszXSkud3JpdGVfdGV4dChub25jZSxlbmNvZGluZz0nYXNjaWknKTsgcHJpbnQoZml4dHVyZV9pc28oc3lzLmFyZ3ZbMl0sbm9uY2UpKQogICAgZWxpZiBzeXMuYXJndlsxXT09J2RlY29kZSc6CiAgICAgICAgdHJ5OiBwcmludCh2YWxpZGF0ZShwYXRobGliLlBhdGgoc3lzLmFyZ3ZbMl0pLnJlYWRfYnl0ZXMoKSxwYXRobGliLlBhdGgoc3lzLmFyZ3ZbM10pLnJlYWRfdGV4dChlbmNvZGluZz0nYXNjaWknKSkpCiAgICAgICAgZXhjZXB0IFZhbHVlRXJyb3I6IHN5cy5leGl0KDIpCg=='))
+            [IO.File]::WriteAllBytes($proof,[Convert]::FromBase64String('IyEvYmluL3NoCiMgT25seSBwdWJsaWMgdGVzdCBkYXRhOyBuZXZlciBjb250YWN0cyBhIG5ldHdvcmsgb3IgbW91bnRzIGhvc3Qgc2hhcmVzLgpjZCAvbW50L2ZpeHR1cmUgfHwgZXhpdCAxCm49JChjYXQgbm9uY2UudHh0IDI+L2Rldi9udWxsKSB8fCBleGl0IDIKY2FzZSAiJG4iIGluICpbITAxXSopIGV4aXQgMzs7IGVzYWMKWyAiJHsjbn0iID0gNjQgXSB8fCBleGl0IDQKIyBlYWNoIGZsYWcgaW5kZXBlbmRlbnRseSBtZWFzdXJlZApmPTsgYWRkKCkgeyBpZiAiJEAiOyB0aGVuIGY9JHtmfTE7IGVsc2UgZj0ke2Z9MDsgZmk7IH0Kb25seV9sbygpIHsgWyAiJChscyAvc3lzL2NsYXNzL25ldCkiID0gbG8gXTsgfQpub19yb3V0ZSgpIHsgWyAtciAvcHJvYy9uZXQvcm91dGUgXSAmJiBbIC1yIC9wcm9jL25ldC9pcHY2X3JvdXRlIF0gJiYgWyAiJCh3YyAtbCA8IC9wcm9jL25ldC9yb3V0ZSkiIC1lcSAxIF0gJiYgISBhd2sgJyQxPT0iMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiICYmICQyPT0iMDAiICYmICQxMCE9ImxvIiB7Zm91bmQ9MX0gRU5EIHtleGl0ICFmb3VuZH0nIC9wcm9jL25ldC9pcHY2X3JvdXRlOyB9CnJlYWRfb25seSgpIHsgZmluZG1udCAtbiAtbyBPUFRJT05TIC9tbnQvZml4dHVyZSB8IGdyZXAgLUVxICcoXnwsKXJvKCx8JCknICYmICEgKHByaW50ZiB4ID4gL21udC9maXh0dXJlL2F0dGVtcHQtd3JpdGUpIDI+L2Rldi9udWxsICYmIFsgISAtZSAvbW50L2ZpeHR1cmUvYXR0ZW1wdC13cml0ZSBdOyB9Cm5vX2hvc3QoKSB7IFsgISAtZSAvaG9zdCBdICYmIFsgISAtZSAvbW50L2hvc3QgXSAmJiBbICEgLWUgL3J1bi9ob3N0IF0gJiYgWyAhIC1lIC9tZWRpYS9zZl9zaGFyZWQgXSAmJiBbICEgLWUgL21udC9jIF0gJiYgWyAhIC1lIC9tbnQvZCBdICYmIFsgISAtZSAvaG9zdC1zZW50aW5lbC50eHQgXSAmJiBbICEgLWUgL21udC9maXh0dXJlL2hvc3Qtc2VudGluZWwudHh0IF07IH0Kc2VjdXJlKCkgeyBbICIkKG9kIC1BbiAtdCB1MSAtaiA0IC1OIDEgL3N5cy9maXJtd2FyZS9lZmkvZWZpdmFycy9TZWN1cmVCb290LSogMj4vZGV2L251bGwgfCB0ciAtZCAnICcpIiA9IDEgXTsgfQphZGQgb25seV9sbzsgYWRkIG5vX3JvdXRlOyBmPSR7Zn0xOyBhZGQgcmVhZF9vbmx5OyBhZGQgbm9faG9zdDsgYWRkIGdyZXAgLXEgJ2Jvb3Q9bGl2ZScgL3Byb2MvY21kbGluZTsgYWRkIHNlY3VyZTsgYWRkIHRlc3QgIiQoaWQgLXUpIiAtZXEgMAppbnY9JChwcmludGYgJyVzJyAiJGYiIHwgdHIgMDEgMTApCmJpdHM9MTEwMTAwMTExMDEwMDEwMSR7bn0ke2Z9JHtpbnZ9MTAxMTAxMDAxMTEwMDAwMTAxMTAxMDAxMTAwMDExMDEKIyBwYWludCBhIGNvbXBhY3QgMTZ4OCBiYXJjb2RlOyB0d28gbGluZXMgcGVyIHJvdywgZm91ciBjaGFycyBwZXIgY2VsbC4KIyByZWNlaXB0IGlzIGV4YWN0bHkgMTI4IGJpdHMsIG5vIHRleHQgb3IgZ3Vlc3Qgc3RyaW5ncyBhcmUgZXZhbHVhdGVkIGJ5IGhvc3QuCnByaW50ZiAnXDAzM1swbVwwMzNbMkpcMDMzW0hcMDMzWz8yNWwnCnJvdz0xCndoaWxlIFsgIiRyb3ciIC1sZSA4IF07IGRvCiAgaj0wOyB3aGlsZSBbICIkaiIgLWx0IDIgXTsgZG8KICAgIGNvbD0xOyB3aGlsZSBbICIkY29sIiAtbGUgMTYgXTsgZG8KICAgICAgcG9zPSQoKCAocm93LTEpKjE2K2NvbCApKTsgYml0PSQocHJpbnRmICclcycgIiRiaXRzIiB8IGN1dCAtYyAiJHBvcyIpCiAgICAgIGlmIFsgIiRiaXQiID0gMSBdOyB0aGVuIHByaW50ZiAnXDAzM1s0Mm0gICAgJzsgZWxzZSBwcmludGYgJ1wwMzNbNDFtICAgICc7IGZpCiAgICAgIGNvbD0kKChjb2wrMSkpCiAgICBkb25lCiAgICBwcmludGYgJ1wwMzNbMG1cbic7IGo9JCgoaisxKSkKICBkb25lCiAgcm93PSQoKHJvdysxKSkKZG9uZQpwcmludGYgJ1wwMzNbMG0nOyBzbGVlcCAzNQo='))
+            Native-Checked 'python' @($fixture,'test') (Join-Path $root 'tests.log')
+            Write-Output 'SYNTHETIC_RECEIPT_TESTS=8 PASS'
+            Native-Checked 'python' @($fixture,'make',$isoFixture,$nonce) (Join-Path $root 'fixture.log')
+            Write-Output ('FIXTURE_SHA256='+(Get-FileHash -Algorithm SHA256 -LiteralPath $isoFixture).Hash)
+            $stage='AUTHENTICATE_MEDIA'; $fingerprint='DF9B9C49EAA9298432589D76DA87E80D6294BE9B'
+            $base='https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid'
+            $file='debian-live-13.7.0-amd64-standard.iso'; $media=Join-Path $root $file
+            $key=Join-Path $root 'debian-key.asc'; $sum=Join-Path $root 'SHA512SUMS'; $sig=Join-Path $root 'SHA512SUMS.sign'; $gpgHome=Join-Path $root 'gpg'
+            New-Item -ItemType Directory -Path $gpgHome | Out-Null
+            $gpgCmd=Get-Command gpg.exe -ErrorAction SilentlyContinue
+            $gpg=if ($gpgCmd) {$gpgCmd.Source} else {Join-Path $env:ProgramFiles 'Git\usr\bin\gpg.exe'}
+            Assert-True (Test-Path -LiteralPath $gpg) 'GPG missing'
+            Download 'https://www.debian.org/CD/key-DA87E80D6294BE9B.txt' $key 20 1048576
+            Download "$base/SHA512SUMS" $sum 20 1048576
+            Download "$base/SHA512SUMS.sign" $sig 20 1048576
+            Native-Checked $gpg @('--batch','--homedir',$gpgHome,'--no-auto-key-retrieve','--import',$key) (Join-Path $root 'import.log')
+            $gpgLog=Join-Path $root 'verify.log'
+            Native-Checked $gpg @('--batch','--homedir',$gpgHome,'--no-auto-key-retrieve','--status-fd','1','--verify',$sig,$sum) $gpgLog
+            $statuses=@(Get-Content -LiteralPath $gpgLog)
+            $valid=@($statuses | Where-Object {$_ -match '^\[GNUPG:\] VALIDSIG '})
+            Assert-True ($valid.Count -eq 1 -and (($valid[0] -split ' ')[2] -eq $fingerprint -or ($valid[0] -split ' ')[-1] -eq $fingerprint)) 'Debian signing fingerprint mismatch'
+            Assert-True (-not ($statuses -match '^\[GNUPG:\] (BADSIG|ERRSIG|REVKEYSIG|EXPKEYSIG|EXPSIG|KEYEXPIRED|SIGEXPIRED) ')) 'Invalid signature status'
+            $matches=@(Get-Content -LiteralPath $sum | Where-Object {$_ -match ('^[A-Fa-f0-9]{128} [ *]'+[regex]::Escape($file)+'$')})
+            Assert-True ($matches.Count -eq 1) 'Pinned release absent in authenticated manifest; no automatic substitution'
+            $want=$matches[0].Substring(0,128).ToUpperInvariant()
+            Download "$base/$file" $media 300 3221225472
+            Budget 20
+            $actual=(Get-FileHash -LiteralPath $media -Algorithm SHA512).Hash
+            Assert-True ($actual -eq $want) 'Official ISO SHA512 mismatch'
+            $verified=$true; Write-Output "MEDIA=$file SIGNER=$fingerprint SHA512=$actual"
+            Write-Output ('CHECKSUM_MANIFEST_SHA256='+(Get-FileHash -Algorithm SHA256 -LiteralPath $sum).Hash)
+            $stage='CREATE_VM'; Budget 255
+            $vm=New-VM -Name $name -Generation 2 -MemoryStartupBytes 1GB -NoVHD -Path $root; $created=$true
+            Assert-True ("$((Get-VMFirmware -VM $vm).SecureBoot)" -eq 'On') 'Secure Boot not enabled at creation'
+            Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority
+            Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -AutomaticStartAction Nothing -AutomaticStopAction TurnOff
+            Set-VMProcessor -VM $vm -Count 1
+            Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
+            Get-VMIntegrationService -VM $vm | Where-Object {$_.Name -ne 'Heartbeat'} | Disable-VMIntegrationService
+            $dvd=Add-VMDvdDrive -VM $vm -Path $media -Passthru
+            Add-VMDvdDrive -VM $vm -Path $isoFixture | Out-Null
+            Set-VMFirmware -VM $vm -BootOrder $dvd
+            Guard-VM; Write-Output 'I01_HOST_INVENTORY=PASS GEN2 SECURE_BOOT_ON 1VCPU 1GIB NO_NIC NO_VHD HEARTBEAT_ONLY NO_COM'
+            $stage='BOOT'; Start-VM -VM $vm | Out-Null
+            $ns='root/virtualization/v2'
+            $cs=Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter ("Name='"+$vm.Id.ToString()+"'") -OperationTimeoutSec 8
+            $keyboard=Get-CimAssociatedInstance -InputObject $cs -ResultClassName Msvm_Keyboard -OperationTimeoutSec 8
+            Assert-True (@($keyboard).Count -eq 1) 'Owned keyboard identity missing'
+            # Default boot menu only: one Enter if heartbeat has not arrived after 20 seconds.
+            $bootWait=[Diagnostics.Stopwatch]::StartNew(); $entered=$false
+            while ($bootWait.Elapsed.TotalSeconds -lt 125) {
+              Guard-VM
+              $hb="$( (Get-VM -Id $vm.Id).Heartbeat )"
+              if ($hb -match '^Ok(Applications(Healthy|Unknown|Critical))?$') { $heartbeat=$true; break }
+              if (-not $entered -and $bootWait.Elapsed.TotalSeconds -gt 20) { $entered=$true; Keyboard-Key 13 }
+              Start-Sleep -Seconds 3
+            }
+            Write-Output "GUEST_HEARTBEAT=$heartbeat"
+            if ($heartbeat) {
+              $stage='GUEST_FIXTURE'; Budget 100
+              Start-Sleep -Seconds 22
+              Guard-VM
+              # Stock standard live console autologin must already be available; no login credentials used.
+              $command='sudo -n mkdir -p /mnt/fixture; sudo -n mount -t iso9660 -o ro -L ISOLATION /mnt/fixture && sudo -n sh /mnt/fixture/proof.sh'
+              $r=Invoke-CimMethod -InputObject $keyboard -MethodName TypeText -Arguments @{asciiText=$command} -OperationTimeoutSec 15
+              Assert-True ($r.ReturnValue -eq 0) 'Owned virtual keyboard text failed'
+              Keyboard-Key 13
+              $service=Get-CimInstance -Namespace $ns -ClassName Msvm_VirtualSystemManagementService -OperationTimeoutSec 8
+              $setting=@(Get-CimAssociatedInstance -InputObject $cs -ResultClassName Msvm_VirtualSystemSettingData -OperationTimeoutSec 8 | Where-Object {$_.VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized'})
+              Assert-True ($setting.Count -eq 1) 'Owned current VM settings missing'
+              $raw=Join-Path $root 'frame.raw'; $decoded=Join-Path $root 'decoded.txt'
+              $visualWait=[Diagnostics.Stopwatch]::StartNew()
+              while ($visualWait.Elapsed.TotalSeconds -lt 55) {
+                Guard-VM
+                $frame=Invoke-CimMethod -InputObject $service -MethodName GetVirtualSystemThumbnailImage -Arguments @{TargetSystem=$setting[0];WidthPixels=[uint16]640;HeightPixels=[uint16]480} -OperationTimeoutSec 8
+                if ($frame.ReturnValue -eq 0 -and $frame.ImageData.Length -eq 614400) {
+                  [IO.File]::WriteAllBytes($raw,[byte[]]$frame.ImageData)
+                  $ErrorActionPreference='Continue'; & python $fixture decode $raw $nonce 1>$decoded 2>($decoded+'.err'); $code=$LASTEXITCODE; $ErrorActionPreference='Stop'
+                  if ($code -eq 0) {
+                    $candidate=(Get-Content -LiteralPath $decoded -Raw).Trim()
+                    Assert-True ($candidate -match '^[01]{8}$') 'Decoder output invalid'
+                    $receipt=$candidate; Write-Output ('FRAME_SHA256='+(Get-FileHash -LiteralPath $raw -Algorithm SHA256).Hash); break
+                  }
+                }
+                Start-Sleep -Seconds 2
+              }
+            }
+            $stage='POSTCHECK'; Guard-VM
+            Assert-True ((Get-FileHash -LiteralPath $isoFixture -Algorithm SHA256).Hash -eq (Get-Content -LiteralPath (Join-Path $root 'fixture.log') -Raw).Trim().ToUpperInvariant()) 'Fixture changed'
+            if ($receipt) { Write-Output "GUEST_RECEIPT_FLAGS=$receipt"; Write-Output 'FLAG_ORDER=ONLY_LOOPBACK,NO_EXTERNAL_ROUTE,NONCE_FROM_OPTICAL_MEDIA,WRITE_REFUSED,COMMON_HOST_PATHS_ABSENT,LIVE_BOOT,GUEST_SECURE_BOOT,ROOT_CONTEXT' }
+            else { Write-Output 'GUEST_RECEIPT=NOT_OBSERVED' }
+            Write-Output 'POSTCHECK_SECURE_BOOT_ON=PASS'
+          } catch {
+            # No arbitrary guest logs, credentials, host paths, or exception messages in public output.
+            Write-Output "STAGE_FAILED=$stage ERROR_TYPE=$($_.Exception.GetType().Name)"
+          } finally {
+            if ($created) {
+              $current=Get-VM -Id $vm.Id -ErrorAction SilentlyContinue
+              if ($current) { if ($current.State -ne 'Off') { Stop-VM -VM $current -TurnOff -Force -ErrorAction Continue }; Remove-VM -VM $current -Force -ErrorAction Continue }
+            }
+            $remaining=Get-VM -Name $name -ErrorAction SilentlyContinue
+            if (-not $remaining -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Continue }
+            $clean=(-not $remaining -and -not (Test-Path -LiteralPath $root))
+            Write-Output "CLEANUP_VERIFIED=$clean MEDIA_AUTHENTICATED=$verified HEARTBEAT=$heartbeat ELAPSED_SECONDS=$([int]$deadline.Elapsed.TotalSeconds)"
+          }
+          if (-not $clean -or -not $verified -or -not $heartbeat -or $receipt -ne '11111111' -or $stage -ne 'POSTCHECK') { exit 1 }
+      - name: Verify job-owned emergency cleanup
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name='public-linux-probe-'+$env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT
+          if ($name -notmatch '^public-linux-probe-[0-9]+-[0-9]+$') { throw 'Invalid identity' }
+          $root=Join-Path $env:RUNNER_TEMP $name
+          $vm=Get-VM -Name $name -ErrorAction SilentlyContinue
+          if ($vm) { if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }; Remove-VM -VM $vm -Force }
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          if ((Get-VM -Name $name -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $root)) { throw 'Cleanup failed' }
+          Write-Output 'EMERGENCY_CLEANUP_VERIFIED'

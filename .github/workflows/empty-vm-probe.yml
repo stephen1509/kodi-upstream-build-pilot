@@ -1,0 +1,39 @@
+﻿name: Empty Hyper-V startup experiment
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Empty isolated VM startup and cleanup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "EmptyProbe-$env:GITHUB_RUN_ID"
+          $created = $false
+          try {
+            Get-VMHost | Select-Object LogicalProcessorCount,MemoryCapacity | Format-List
+            if (Get-VM -Name $name -ErrorAction SilentlyContinue) { throw 'Name collision' }
+            New-VM -Name $name -Generation 2 -MemoryStartupBytes 2GB -NoVHD | Out-Null
+            $created = $true
+            Set-VMProcessor -VMName $name -Count 1
+            Set-VMMemory -VMName $name -DynamicMemoryEnabled $false
+            Get-VMNetworkAdapter -VMName $name | Remove-VMNetworkAdapter
+            if (@(Get-VMNetworkAdapter -VMName $name).Count -ne 0) { throw 'NIC present' }
+            if (@(Get-VMHardDiskDrive -VMName $name).Count -ne 0) { throw 'Disk present' }
+            Get-VM -Name $name | Select-Object Name,State,Generation,MemoryStartup,ProcessorCount | Format-List
+            Start-VM -Name $name
+            $vm = Get-VM -Name $name
+            Write-Host "START_STATE=$($vm.State)"
+            if ($vm.State -ne 'Running') { throw 'VM not running' }
+          } finally {
+            if ($created) {
+              $vm = Get-VM -Name $name
+              if ($vm.State -ne 'Off') { Stop-VM -Name $name -TurnOff -Force }
+              Remove-VM -Name $name -Force
+              if (Get-VM -Name $name -ErrorAction SilentlyContinue) { throw 'Cleanup failed' }
+              Write-Host 'VM_REMOVAL_VERIFIED'
+            }
+          }

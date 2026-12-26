@@ -1,0 +1,92 @@
+name: Secure Boot serial configuration V6
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: serial-config-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Independent serial configuration readback without boot
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $name="public-serial-v6-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root=Join-Path $env:RUNNER_TEMP $name
+          $pipe="\\.\pipe\$name"
+          function Assert($ok,$msg) { if (-not $ok) { throw $msg } }
+          Assert ($name -match '^public-serial-v6-[0-9]+-[0-9]+$') 'Identity'
+          Assert (-not (Get-VM -Name $name -ErrorAction SilentlyContinue)) 'Existing VM'
+          Assert (-not (Test-Path -LiteralPath $root)) 'Existing directory'
+          $os=Get-CimInstance Win32_OperatingSystem
+          Assert (($os.FreePhysicalMemory-0.3*$os.TotalVisibleMemorySize) -ge 1048576) 'RAM reserve'
+          $ownedId=$null
+          $createdRoot=$false
+          try {
+            New-Item -ItemType Directory -Path $root | Out-Null
+            $createdRoot=$true
+            $vm=New-VM -Name $name -Generation 2 -MemoryStartupBytes 1GB -NoVHD -Path $root
+            $ownedId=$vm.Id
+            Assert ($ownedId -ne [guid]::Empty -and $vm.Name -ceq $name) 'Created identity'
+            $before=Get-VMFirmware -VM $vm
+            $before | Select-Object SecureBoot,SecureBootTemplate,SecureBootTemplateId | Format-List | Out-String | Write-Output
+            Assert ($before.SecureBoot -eq 'On') 'Initial Secure Boot'
+            Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority
+            Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -AutomaticStartAction Nothing -AutomaticStopAction TurnOff
+            Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes 1GB
+            Set-VMProcessor -VM $vm -Count 1
+            Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
+            Get-VMDvdDrive -VM $vm | Remove-VMDvdDrive
+            Get-VMIntegrationService -VM $vm | Where-Object Name -ne Heartbeat | Disable-VMIntegrationService
+            Set-VMComPort -VM $vm -Number 1 -Path $pipe -DebuggerMode Off
+            $ports=@(Get-VMComPort -VM $vm)
+            $one=@(Get-VMComPort -VM $vm -Number 1)
+            $two=@(Get-VMComPort -VM $vm -Number 2)
+            $ports | Select-Object Id,VMId,Name,Path,DebuggerMode | Format-List | Out-String | Write-Output
+            Assert ($ports.Count -eq 2 -and $one.Count -eq 1 -and $two.Count -eq 1) 'Port cardinality'
+            Assert ($one[0].Id -and $two[0].Id -and $one[0].Id -ne $two[0].Id) 'Distinct port IDs'
+            Assert (@($ports | Where-Object Id -eq $one[0].Id).Count -eq 1 -and @($ports | Where-Object Id -eq $two[0].Id).Count -eq 1) 'Enumeration identity'
+            Assert ($one[0].VMId -eq $ownedId -and $two[0].VMId -eq $ownedId) 'Port ownership'
+            Assert ($one[0].Path -ceq $pipe -and "$($one[0].DebuggerMode)" -eq 'Off') 'COM1'
+            Assert ([string]::IsNullOrEmpty($two[0].Path) -and "$($two[0].DebuggerMode)" -eq 'Off') 'COM2'
+            $after=Get-VMFirmware -VM $vm
+            $after | Select-Object SecureBoot,SecureBootTemplate,SecureBootTemplateId | Format-List | Out-String | Write-Output
+            Assert ($after.SecureBoot -eq 'On' -and $after.SecureBootTemplate -eq 'MicrosoftUEFICertificateAuthority') 'Final Secure Boot and template'
+            $current=Get-VM -Id $ownedId
+            Assert ($current.State -eq 'Off' -and $current.Generation -eq 2 -and $current.Name -ceq $name) 'VM identity and state'
+            Assert ((Get-VMProcessor -VM $vm).Count -eq 1) 'CPU'
+            $mem=Get-VMMemory -VM $vm
+            Assert (-not $mem.DynamicMemoryEnabled -and $mem.Startup -eq 1GB) 'Static memory'
+            Assert (@(Get-VMNetworkAdapter -VM $vm).Count -eq 0) 'NIC'
+            Assert (@(Get-VMHardDiskDrive -VM $vm).Count -eq 0) 'Disk'
+            Assert (@(Get-VMDvdDrive -VM $vm).Count -eq 0) 'Optical'
+            Assert (@(Get-VMIntegrationService -VM $vm | Where-Object {$_.Enabled -and $_.Name -ne 'Heartbeat'}).Count -eq 0) 'Integration'
+            Assert (@(Get-VMSnapshot -VM $vm).Count -eq 0) 'Snapshots'
+            Write-Output 'SERIAL_CONFIGURATION_PASS SECURE_BOOT_ON DEBUGGER_OFF NO_BOOT'
+          } finally {
+            if ($ownedId) {
+              $owned=Get-VM -Id $ownedId -ErrorAction SilentlyContinue
+              if ($owned) {
+                Assert ($owned.Name -ceq $name -and $owned.State -eq 'Off') 'Cleanup ownership/state'
+                Remove-VM -VM $owned -Force
+              }
+            }
+            Assert (-not (Get-VM -Name $name -ErrorAction SilentlyContinue)) 'VM cleanup'
+            if ($createdRoot -and (Test-Path -LiteralPath $root)) {
+              Remove-Item -LiteralPath $root -Recurse -Force
+            }
+            Assert (-not (Test-Path -LiteralPath $root)) 'Directory cleanup'
+            Write-Output 'CLEANUP_VERIFIED'
+          }
+      - name: Verify absence without destructive fallback
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $name="public-serial-v6-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root=Join-Path $env:RUNNER_TEMP $name
+          if ((Get-VM -Name $name -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $root)) { throw 'Cleanup not verified; no unowned deletion' }
+          Write-Output 'ABSENCE_VERIFIED'
